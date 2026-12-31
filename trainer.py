@@ -6,7 +6,7 @@ from tqdm.auto import tqdm
 from dataclasses import dataclass, asdict
 
 import gymnasium
-from gymnasium.wrappers import RecordVideo
+from gymnasium.wrappers.vector import RecordVideo
 from vizdoom import gymnasium_wrapper
 import imageio
 
@@ -17,29 +17,32 @@ from torch.nn import functional as F
 
 from rl_agent import RLConfig, RLAgentMLP, RLAgentConv
 
+SEED=3407
+
 @dataclass
 class TrainConfig:
-    steps: int = int(1e6)
-    start_step: int = 0
+    full_sessions: int = 1024
+    start_session: int = 0
     lr: float = 1e-4
-    batch_size: int = 128
+    batch_size: int = 8
 
     disc_rate: float = 0.99
     entr_weight: float = 0.01
 
-    run_name: str = "rlconv"
+    run_name: str = "rlconv_test_multigame_2"
     run_location: str = f"./runs/{run_name}"
 
 
-def set_seed(seed=3407):
+def set_seed(seed=SEED):
     random.seed(seed)
     np.random.seed(seed)
 
     torch.manual_seed(seed)
     torch.cuda.manual_seed(seed)
 
-def setup_env():
-    env = gymnasium.make("VizdoomDefendCenter-v1", render_mode="rgb_array")
+def setup_env(config):
+    env = gymnasium.make_vec("VizdoomDefendCenter-v1", render_mode="rgb_array", num_envs=config.batch_size, 
+                             vectorization_mode='async', frame_skip=4, vector_kwargs=dict(context="spawn"))
 
     env = RecordVideo(
         env,
@@ -48,16 +51,16 @@ def setup_env():
     )
     return env
 
-def save_state(config, model, optimizer, scheduler, last_step):
+def save_state(config, model, optimizer, scheduler, last_session):
     checkpoint = {
         "model_state": model.state_dict(),
         "optimizer_state": optimizer.state_dict(),
         "scheduler_state": scheduler.state_dict(),
         "config": asdict(config),
-        "last_step": last_step
+        "last_session": last_session
 
     }
-    torch.save(checkpoint, os.path.join(config.run_location, "ckpt", f"{last_step}_step.pt"))
+    torch.save(checkpoint, os.path.join(config.run_location, "ckpt", f"{last_session}_step.pt"))
 
 def save_video(frames, path, fps=35):
     imageio.mimsave(path, frames, fps=fps)
@@ -79,8 +82,11 @@ def load_state(ckpt_dir, config, model, optimizer, scheduler):
         optimizer.load_state_dict(state_dict["optimizer_state"])
         # scheduler.load_state_dict(state_dict["scheduler_state"])
 
+        fs = config.full_sessions
+
         config = TrainConfig(**state_dict["config"])
-        config.start_step = state_dict["last_step"] + 1
+        config.start_session = state_dict["last_session"] + 1
+        config.full_sessions = fs
     return config
 
 def main():
@@ -98,62 +104,69 @@ def main():
     os.makedirs(logs_dir, exist_ok=True)
 
     optimizer = optim.Adam(model.parameters(), lr=train_config.lr)
-    scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=train_config.steps // 3)
+    scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=train_config.full_sessions// 3)
 
     train_config = load_state(ckpt_dir, train_config, model, optimizer, scheduler)
 
-    print(f"Starting training from step {train_config.start_step}")
+    print(f"Starting training from step {train_config.start_session}")
 
     model.train()
     losses = []
 
-    env = setup_env()
-    obs, info = env.reset()
-    log_probs, entropies, rewards = [], [], []
-    frames = []
-    for step in tqdm(range(train_config.start_step, train_config.steps), desc="Training rl agent"):
-        frames.append(obs['screen'].copy())
-        torch_obs = torch.as_tensor(obs['screen'], dtype=torch.float32).to(device) / 255
-        torch_obs = torch_obs[None, :].permute(0, 3, 1, 2)
+    env = setup_env(train_config)
+    obs, info = env.reset(seed=SEED)
+    for session in tqdm(range(train_config.start_session, train_config.full_sessions), desc="Training rl agent"):
+        
+        log_probs, entropies, rewards, masks = [], [], [], []
+        alive_mask = np.ones(train_config.batch_size, dtype=bool)
+        frames = []
+        while any(alive_mask):
+            if alive_mask[0]:frames.append(obs['screen'][0].copy())
 
-        logits = model(torch_obs)
-        distr = torch.distributions.Categorical(logits=logits)
-        action = distr.sample()
-        log_probs.append(distr.log_prob(action))
-        entropies.append(distr.entropy())
+            torch_obs = torch.as_tensor(obs['screen'], dtype=torch.float32).to(device) / 255
+            torch_obs = torch_obs.permute(0, 3, 1, 2)
 
-        obs, reward, terminated, truncated, info = env.step(action.item())
-        rewards.append(reward)
+            logits = model(torch_obs)
+            distr = torch.distributions.Categorical(logits=logits)
+            action = distr.sample()
+            log_probs.append(distr.log_prob(action))
+            entropies.append(distr.entropy())
+            masks.append(alive_mask.copy())
 
-        if terminated or truncated or step == train_config.steps-1:
-            returns, rew = [], 0.0
-            for new_rew in reversed(rewards):
-                rew = new_rew + train_config.disc_rate * rew
-                returns.append(rew)
-            returns = torch.tensor(list(reversed(returns))).to(device)
+            obs, reward, term, trunc, info = env.step(action.cpu().numpy())
+            rewards.append(reward * alive_mask)
+            alive_mask = alive_mask & (~(term | trunc))
 
-            returns = (returns - returns.mean()) / (returns.std() + 1e-8)
-            pol_rew = (torch.cat(log_probs) * returns).mean()
-            ent_rew = torch.cat(entropies).mean() * train_config.entr_weight
+        returns, rew = np.zeros((len(rewards), train_config.batch_size)), np.zeros(train_config.batch_size)
+        for rew_i in range(len(rewards)-1, -1, -1):
+            rew = rewards[rew_i] + train_config.disc_rate * rew
+            returns[rew_i] = rew
 
-            loss = -(pol_rew + ent_rew)
+        mask = torch.as_tensor(np.array(masks)).to(device)
+        returns = torch.as_tensor(returns).to(device)[mask]
+        returns = (returns - returns.mean()) / (returns.std() + 1e-8)
 
-            optimizer.zero_grad()
-            loss.backward()
-            optimizer.step()
-            scheduler.step()
+        pol_rew = (torch.stack(log_probs)[mask] * returns).mean()
+        ent_rew = torch.stack(entropies)[mask].mean() * train_config.entr_weight
 
-            losses.append(loss.item())
-            log_probs, entropies, rewards = [], [], []
-            obs, info = env.reset()
+        loss = -(pol_rew + ent_rew)
 
-            save_state(train_config, model, optimizer, scheduler, step)
-            if train_config.start_step == 0 and len(losses) == 1:
-                path_name = "first_session.mp4"
-            else:
-                path_name = "last_session.mp4"
-            save_video(frames, os.path.join(logs_dir, path_name))
-            frames = []
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+        scheduler.step()
+
+        losses.append(loss.item())
+        obs, info = env.reset()
+
+        if session % 64 == 0:
+            save_state(train_config, model, optimizer, scheduler, session)
+        if session == 0:
+            path_name = "first_session.mp4"
+        else:
+            path_name = "last_session.mp4"
+        save_video(frames, os.path.join(logs_dir, path_name))
+        frames = []
 
     env.close()
     with open(os.path.join(logs_dir, "losses.txt"), "w") as f:
