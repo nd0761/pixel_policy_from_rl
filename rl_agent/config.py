@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 
 @dataclass
-class RLConfig():
+class RLConfig:
     in_channels: int = 3
     w: int = 320
     h: int = 240

@@ -43,4 +43,4 @@ for _ in range(20000):
 avg_reward.append(reward)
 env.close()
 
-print(f"Average reward per session for an untrained RL agent: {sum(avg_reward) / len(avg_reward)}")
+print(f"Average reward per session for an untrained RL agent (): {sum(avg_reward) / len(avg_reward)}")
