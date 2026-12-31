@@ -1,0 +1,10 @@
+gymnasium[other]
+moviepy
+imageio-ffmpeg
+
+numpy
+torch
+torchvision
+torchaudio
+
+vizdoom

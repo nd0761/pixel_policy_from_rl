@@ -1,0 +1,2 @@
+videos/ # directory for recorded sessions
+.rl_venv/ #environment dir
